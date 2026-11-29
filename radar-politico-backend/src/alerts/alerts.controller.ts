@@ -1,8 +1,10 @@
-import { Controller, Post, Query } from '@nestjs/common';
+import { Controller, Post, Query, UseGuards } from '@nestjs/common';
+import { SecretGuard } from '../secret.guard';
 import { AlertsService } from './alerts.service';
 import { ScraperService } from '../scraper/scraper.service';
 import { PEMEX_KEYWORDS } from '../keywords';
 
+@UseGuards(SecretGuard)
 @Controller('alertas')
 export class AlertsController {
   constructor(
