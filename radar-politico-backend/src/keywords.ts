@@ -61,14 +61,15 @@ function escapeRegex(texto: string): string {
  * Filtro previo a Claude: Google News a veces devuelve notas que solo
  * mencionan el término en menús o "notas relacionadas". Si el título, el
  * resumen o el texto extraído no contienen ningún término ancla (palabra
- * completa, admite plural), la nota se descarta sin gastar en Claude.
+ * que empiece igual: "gasolina" cubre "gasolineras", "ducto" cubre "ductos"
+ * pero no "productos"), la nota se descarta sin gastar en Claude.
  */
 const REGEX_ANCLA = new RegExp(
   '\\b(' +
-    [...GRUPOS_BUSQUEDA.flat(), 'petroleo', 'petrolera', 'petrolero', 'refineria', 'combustible']
+    [...GRUPOS_BUSQUEDA.flat(), 'gasoliner', 'petrol', 'refineri', 'combustib', 'crudo']
       .map(t => escapeRegex(sinAcentos(t)).replace(/ /g, '\\s+'))
       .join('|') +
-    ')(s|es)?\\b',
+    ')',
 );
 
 export function contieneTerminoAncla(texto: string): boolean {
