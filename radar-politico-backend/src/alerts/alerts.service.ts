@@ -6,11 +6,40 @@ import { z } from 'zod';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { GoogleDecoder } from 'google-news-url-decoder';
 import { Noticia } from '../scraper/scraper.service';
+import { Medio, medioPorUrl } from '../medios';
+import { PALABRAS_CONTEXTO, contieneTerminoAncla } from '../keywords';
 
 const ClasificacionSchema = z.object({
+  relevante: z.boolean(),
+  motivo: z.string(),
   semaforo: z.enum(['🟢', '🟡', '🔴']),
-  fragmentos: z.array(z.number().int()).length(3),
+  parrafos: z.array(z.number().int()),
 });
+
+export type ResultadoAlerta = 'enviada' | 'descartada' | 'error';
+
+export type AlertaPreparada =
+  | { estado: 'lista'; mensaje: string; titulo: string; medio: Medio }
+  | { estado: 'descartada' | 'error'; motivo: string };
+
+export interface NotaExtraida {
+  /** Bloques de texto (bajada, párrafos, subtítulos) en el orden de la página. */
+  bloques: string[];
+  /** El medio declara que la nota completa no es de acceso libre (muro de pago). */
+  parcial: boolean;
+  /** og:title o <h1> de la página, por si no hay título de Google News. */
+  tituloPagina: string;
+}
+
+/** Límite de Telegram: 4096 caracteres por mensaje. Dejamos margen. */
+const MAX_CARACTERES_TELEGRAM = 3800;
+
+const AVISO_SIN_TEXTO =
+  '• [No fue posible recuperar el texto de la nota desde el sitio del medio.]';
+const AVISO_MURO_DE_PAGO =
+  '• [El medio restringe el acceso a la nota (muro de pago); no fue posible recuperar su texto.]';
+const AVISO_PARCIAL =
+  '• [El medio restringe el acceso al resto de la nota; solo se recuperó el texto público.]';
 
 const decoder = new GoogleDecoder();
 
@@ -21,32 +50,81 @@ function limpiar(texto: string): string {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
 }
 
-async function resolverURL(googleUrl: string, logger: Logger): Promise<string> {
+function normalizarEspacios(texto: string): string {
+  return texto.replace(/\s+/g, ' ').trim();
+}
+
+/** Minúsculas y sin acentos, para comparar sin distinguir mayúsculas ni acentos. */
+function normalizar(texto: string): string {
+  return texto
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase();
+}
+
+/** Regla de negritas del protocolo: el texto contiene "Pemex" o "Petróleos Mexicanos". */
+export function mencionaPemex(texto: string): boolean {
+  const t = normalizar(texto);
+  return t.includes('pemex') || t.includes('petroleos mexicanos');
+}
+
+async function resolverURL(googleUrl: string, logger: Logger): Promise<string | null> {
+  if (!googleUrl.includes('news.google.com')) return googleUrl;
   try {
     const result = await decoder.decode(googleUrl);
     if (result.status && result.decoded_url) return result.decoded_url;
+    logger.warn('Decoder no resolvió la URL: ' + googleUrl);
   } catch (e) {
-    logger.warn('Decoder fallo: ' + e.message);
+    logger.warn('Decoder falló: ' + (e instanceof Error ? e.message : String(e)));
   }
-  return googleUrl;
+  return null;
 }
 
-async function leerArticulo(
-  url: string,
-  logger?: Logger,
-): Promise<string[]> {
+const SELECTORES_CUERPO = [
+  '[itemprop="articleBody"]',
+  '.entry-content',
+  '[class*="article-body"]',
+  '[class*="articleBody"]',
+  '[class*="ArticleBody"]',
+  '[class*="article-content"]',
+  '[class*="article__content"]',
+  '[class*="nota-contenido"]',
+  '[class*="news-body"]',
+  '[class*="post-content"]',
+  '[class*="td-post-content"]',
+  '.nota',
+  '.content',
+  'article',
+  'main',
+];
+
+const SELECTORES_BAJADA = [
+  '[class*="bajada"]',
+  '[class*="sumario"]',
+  '[class*="subtitulo"]',
+  '[class*="subtitle"]',
+  '[class*="entradilla"]',
+  '[class*="dek"]',
+  '[class*="excerpt"]',
+  '[class*="lead"]',
+];
+
+export async function extraerNota(url: string, logger?: Logger): Promise<NotaExtraida> {
+  const vacia: NotaExtraida = { bloques: [], parcial: false, tituloPagina: '' };
+
   try {
     const { data } = await axios.get(url, {
       timeout: 15000,
       maxRedirects: 5,
+      responseType: 'text',
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'es-MX,es;q=0.9,en;q=0.8',
       },
       validateStatus: status => status >= 200 && status < 400,
@@ -54,169 +132,244 @@ async function leerArticulo(
 
     const $ = cheerio.load(data);
 
-    /*
-     * Eliminamos elementos que no forman parte del cuerpo editorial.
-     */
-    $(
-      'script, style, nav, header, footer, aside, noscript, iframe, form, ' +
-      '.advertisement, .ads, .social, .share, .related, .recommended',
-    ).remove();
+    const tituloPagina = normalizarEspacios(
+      $('meta[property="og:title"]').attr('content') || $('h1').first().text() || '',
+    );
 
     /*
-     * MÉTODO 1 — JSON-LD articleBody
-     *
-     * Muchos publishers modernos exponen el artículo completo aquí.
+     * JSON-LD: cuerpo completo (respaldo) y bandera de muro de pago.
      */
-    const jsonLdBodies: string[] = [];
+    const cuerposJsonLd: string[] = [];
+    let parcial = false;
 
     $('script[type="application/ld+json"]').each((_, el) => {
       try {
-        const raw = $(el).contents().text().trim();
-        if (!raw) return;
-
-        const parsed = JSON.parse(raw);
-        const items = Array.isArray(parsed) ? parsed : [parsed];
-
+        const parsed = JSON.parse($(el).contents().text().trim());
+        const raiz = Array.isArray(parsed) ? parsed : [parsed];
+        const items = raiz.flatMap(i =>
+          i && Array.isArray(i['@graph']) ? [i, ...i['@graph']] : [i],
+        );
         for (const item of items) {
-          if (
-            item &&
-            typeof item === 'object' &&
-            typeof item.articleBody === 'string' &&
-            item.articleBody.length > 300
-          ) {
-            jsonLdBodies.push(item.articleBody);
+          if (!item || typeof item !== 'object') continue;
+          if (typeof item.articleBody === 'string' && item.articleBody.length > 300) {
+            cuerposJsonLd.push(item.articleBody);
           }
-
-          if (
-            item &&
-            typeof item === 'object' &&
-            Array.isArray(item['@graph'])
-          ) {
-            for (const graphItem of item['@graph']) {
-              if (
-                graphItem &&
-                typeof graphItem.articleBody === 'string' &&
-                graphItem.articleBody.length > 300
-              ) {
-                jsonLdBodies.push(graphItem.articleBody);
-              }
-            }
+          const libre = item.isAccessibleForFree;
+          if (libre === false || String(libre).toLowerCase() === 'false') {
+            parcial = true;
           }
         }
       } catch {
-        // JSON-LD inválido: continuamos con HTML.
+        // JSON-LD inválido: seguimos con el HTML.
       }
     });
 
     /*
-     * MÉTODO 2 — article p
+     * Bajada: se busca antes de limpiar el DOM porque suele vivir en el
+     * <header> de la nota.
      */
-    const articleParagraphs = $('article p')
-      .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
-      .get()
-      .filter((text: string) => text.length >= 40);
-
-    /*
-     * MÉTODO 3 — main p / selectores editoriales.
-     */
-    const fallbackParagraphs = $(
-      'main p, .content p, .nota p, .entry-content p, ' +
-      '[class*="article-body"] p, [class*="article-content"] p, ' +
-      '[class*="ArticleBody"] p',
-    )
-      .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
-      .get()
-      .filter((text: string) => text.length >= 40);
-
-    let paragraphs: string[] = [];
-
-    if (jsonLdBodies.length > 0) {
-      paragraphs = jsonLdBodies
-        .flatMap(body =>
-          body
-            .split(/\n+/)
-            .map((text: string) => text.replace(/\s+/g, ' ').trim()),
-        )
-        .filter((text: string) => text.length >= 40);
-    }
-
-    if (paragraphs.length < 3 && articleParagraphs.length >= 3) {
-      paragraphs = articleParagraphs;
-    }
-
-    if (paragraphs.length < 3 && fallbackParagraphs.length >= 3) {
-      paragraphs = fallbackParagraphs;
-    }
-
-    /*
-     * Eliminamos duplicados preservando el orden.
-     */
-    paragraphs = [...new Set(paragraphs)];
-
-    /*
-     * Convertimos párrafos largos en unidades editoriales más pequeñas.
-     *
-     * IMPORTANTE:
-     * Cada candidato sigue siendo texto REAL extraído del publisher.
-     * Claude únicamente elegirá IDs; nunca tendrá que reconstruir el texto.
-     */
-    const candidatos: string[] = [];
-
-    for (const paragraph of paragraphs) {
-      const frases = paragraph
-        .match(/[^.!?…]+(?:[.!?…]+|$)/g)
-        ?.map((x: string) => x.trim())
-        .filter((x: string) => x.length >= 45) || [];
-
-      if (frases.length > 0) {
-        candidatos.push(...frases);
-      } else if (paragraph.length >= 45) {
-        candidatos.push(paragraph);
+    let bajada = '';
+    for (const selector of SELECTORES_BAJADA) {
+      const texto = normalizarEspacios($(selector).first().text());
+      if (texto.length >= 40 && texto.length <= 600) {
+        bajada = texto;
+        break;
       }
     }
 
-    const unicos = [...new Set(candidatos)];
+    $(
+      'script, style, nav, header, footer, aside, noscript, iframe, form, figcaption, ' +
+        '.advertisement, .ads, .social, .share, .related, .recommended, ' +
+        '[class*="related"], [class*="newsletter"], [class*="comments"]',
+    ).remove();
 
     /*
-     * Evitamos enviar basura o fragmentos editoriales demasiado cortos.
+     * Elegimos el contenedor con más texto en párrafos.
      */
-    const resultado = unicos
-      .filter(texto => texto.length >= 45)
-      .slice(0, 80);
+    let mejor: ReturnType<typeof $> | null = null;
+    let mejorPuntaje = 0;
 
-    logger?.log(
-      `EXTRACTOR: ${resultado.length} candidatos editoriales encontrados`,
-    );
-
-    if (resultado.length > 0) {
-      logger?.log(`EXTRACTOR CANDIDATO 0: ${resultado[0]}`);
+    for (const selector of SELECTORES_CUERPO) {
+      $(selector).each((_, el) => {
+        const puntaje = $(el)
+          .find('p')
+          .map((__, p) => normalizarEspacios($(p).text()))
+          .get()
+          .filter((t: string) => t.length >= 40)
+          .reduce((suma: number, t: string) => suma + t.length, 0);
+        if (puntaje > mejorPuntaje) {
+          mejorPuntaje = puntaje;
+          mejor = $(el);
+        }
+      });
     }
 
-    return resultado;
+    /*
+     * Respaldo genérico: si ningún selector conocido encontró el cuerpo,
+     * usamos el elemento que contiene directamente más texto en párrafos.
+     */
+    if (mejorPuntaje < 300) {
+      const puntajes = new Map<any, number>();
+      $('p').each((_, p) => {
+        const largo = normalizarEspacios($(p).text()).length;
+        if (largo < 40 || !p.parent) return;
+        puntajes.set(p.parent, (puntajes.get(p.parent) ?? 0) + largo);
+      });
+      for (const [padre, puntaje] of puntajes) {
+        if (puntaje > mejorPuntaje) {
+          mejorPuntaje = puntaje;
+          mejor = $(padre);
+        }
+      }
+    }
+
+    let bloques: string[] = [];
+
+    if (mejor) {
+      bloques = (mejor as ReturnType<typeof $>)
+        .find('p, h2, h3')
+        .map((_, el) => {
+          const texto = normalizarEspacios($(el).text());
+          const esSubtitulo = !$(el).is('p');
+          if (!texto) return null;
+          if (esSubtitulo && texto.length > 200) return null;
+          return texto;
+        })
+        .get()
+        .filter((t: string | null): t is string => !!t);
+    }
+
+    const parrafosLargos = bloques.filter(t => t.length >= 40).length;
+
+    if (parrafosLargos < 2 && cuerposJsonLd.length > 0) {
+      bloques = cuerposJsonLd[0]
+        .split(/\n+/)
+        .map(normalizarEspacios)
+        .filter(t => t.length > 0);
+    }
+
+    if (bajada && !bloques.some(b => b.includes(bajada) || bajada.includes(b))) {
+      bloques.unshift(bajada);
+    }
+
+    bloques = [...new Set(bloques)].slice(0, 150);
+
+    logger?.log(`EXTRACTOR: ${bloques.length} bloques${parcial ? ' (muro de pago)' : ''}`);
+
+    return { bloques, parcial, tituloPagina };
   } catch (error) {
-    logger?.warn(
-      'Extractor fallo: ' +
-        (error instanceof Error ? error.message : String(error)),
-    );
-    return [];
+    logger?.warn('Extractor falló: ' + (error instanceof Error ? error.message : String(error)));
+    return vacia;
   }
 }
 
-function escaparTelegramHtml(texto: string): string {
-  return texto
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+/** Arma el texto final en formato WhatsApp, según el protocolo. */
+export function formatearWhatsApp(
+  semaforo: string,
+  titulo: string,
+  medio: string,
+  parrafos: string[],
+  parcial: boolean,
+  url: string,
+): string {
+  const cuerpo = parrafos.map(p => (mencionaPemex(p) ? `• *${p}*` : `• ${p}`));
+  if (cuerpo.length === 0) cuerpo.push(parcial ? AVISO_MURO_DE_PAGO : AVISO_SIN_TEXTO);
+  else if (parcial) cuerpo.push(AVISO_PARCIAL);
+
+  return [`${semaforo} *${titulo} | ${medio} | Digital*`, ...cuerpo, url].join('\n');
 }
 
-function resaltarPemex(texto: string): string {
-  const escapado = escaparTelegramHtml(texto);
-  return escapado.replace(
-    /Petr[oó]leos Mexicanos \(Pemex\)|Petr[oó]leos Mexicanos|\bPemex\b/gi,
-    match => `<b>${match}</b>`,
-  );
+function escaparTelegramHtml(texto: string): string {
+  return texto.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
+
+/**
+ * Divide el texto en partes que quepan en un mensaje de Telegram,
+ * cortando solo entre párrafos (o dentro de uno si él solo excede el límite).
+ */
+export function partirMensaje(texto: string, max = MAX_CARACTERES_TELEGRAM): string[] {
+  const partes: string[] = [];
+  let actual = '';
+
+  for (const linea of texto.split('\n')) {
+    const trozos: string[] = [];
+    for (let i = 0; i < linea.length; i += max) trozos.push(linea.slice(i, i + max));
+    if (trozos.length === 0) trozos.push('');
+
+    for (const trozo of trozos) {
+      const candidato = actual ? actual + '\n' + trozo : trozo;
+      if (candidato.length > max && actual) {
+        partes.push(actual);
+        actual = trozo;
+      } else {
+        actual = candidato;
+      }
+    }
+  }
+  if (actual) partes.push(actual);
+  return partes;
+}
+
+export type NotaLeida =
+  | { estado: 'leida'; urlReal: string; medio: Medio; nota: NotaExtraida; titulo: string }
+  | { estado: 'descartada' | 'error'; motivo: string };
+
+/**
+ * Pasos deterministas previos a Claude: resolver la URL, confirmar que el
+ * medio está en cobertura, extraer el texto y exigir al menos un término ancla.
+ */
+export async function leerNota(noticia: Noticia, logger: Logger): Promise<NotaLeida> {
+  const urlReal = await resolverURL(noticia.url, logger);
+  if (!urlReal) return { estado: 'error', motivo: 'No se pudo resolver la URL de Google News' };
+
+  const medio = medioPorUrl(urlReal);
+  if (!medio) return { estado: 'descartada', motivo: `Fuera de cobertura: ${urlReal}` };
+
+  const nota = await extraerNota(urlReal, logger);
+  const titulo = limpiar(noticia.titulo) || nota.tituloPagina;
+  if (!titulo) return { estado: 'descartada', motivo: `Sin título: ${urlReal}` };
+
+  if (!contieneTerminoAncla([titulo, noticia.resumen, ...nota.bloques].join('\n'))) {
+    return { estado: 'descartada', motivo: `Sin palabras clave en el texto: ${titulo}` };
+  }
+
+  return { estado: 'leida', urlReal, medio, nota, titulo };
+}
+
+const SYSTEM_PROMPT = `PROTOCOLO DE MONITOREO REGIONAL Y NACIONAL DE PEMEX
+
+Recibirás una nota publicada por un medio de Nuevo León, Coahuila, Chihuahua, Durango, San Luis Potosí, Zacatecas o Aguascalientes, dividida en bloques numerados extraídos literalmente de la página. Debes devolver tres cosas: si la nota es relevante, su semáforo y los IDs de los bloques que forman la nota.
+
+1. RELEVANCIA
+
+La nota es relevante si su tema central, o un tema sustancial dentro de ella, es alguno de estos:
+- Pemex o Petróleos Mexicanos: instalaciones, operaciones, directivos (Juan Carlos Carpio Fragoso, director general), trabajadores, sindicato petrolero, jubilados, prestaciones, contrato colectivo, proveedores, pagos, deuda, inversión, pérdidas, producción o refinación.
+- La Refinería Cadereyta, TADs, centros de distribución, ductos, poliductos, gasoductos, oleoductos o estaciones de bombeo, y sus incidentes o impactos: fugas, derrames, incendios, explosiones, conatos, accidentes, siniestros, contaminación, emisiones, azufre, H2S, olores, evacuaciones, protección civil, riesgos, lesionados o fallecidos.
+- Combustibles e hidrocarburos: gasolina, diésel, turbosina, combustóleo, gas LP; huachicol, tomas clandestinas, robo de combustible, hidrocarburo ilícito; pipas, autotanques, carrotanques o transporte por ducto.
+- Política energética: SENER, soberanía energética, reforma energética, fracking, política petrolera.
+- Calidad del aire, emisiones industriales, inventario de emisiones y partículas contaminantes (PM2.5, PM10) en las entidades de cobertura, incluidos los posicionamientos del gobernador Samuel García o de Raúl Lozano, secretario de Medio Ambiente de Nuevo León.
+
+No es relevante si esos términos aparecen solo de paso (por ejemplo, una gasolinera como referencia de ubicación en una nota policiaca, o una mención aislada dentro de una nota de otro tema).
+
+Palabras clave del protocolo, como referencia: ${PALABRAS_CONTEXTO.join(', ')}.
+
+2. SEMÁFORO (enfoque predominante de la nota respecto de Pemex y el sector)
+
+🟢 Positiva: avances, inversiones, logros, mejoras, beneficios, acuerdos favorables o resultados positivos.
+🟡 Neutral: principalmente informativa, sin valoración claramente favorable o desfavorable.
+🔴 Negativa: accidentes, fugas, derrames, incendios, fallas, deudas, pérdidas, sanciones, denuncias, irregularidades, problemas financieros, deterioro operativo, contaminación, críticas o riesgos.
+
+3. BLOQUES DE LA NOTA
+
+Devuelve en "parrafos" los IDs de TODOS los bloques que forman parte de la nota, de principio a fin y en su orden original: la bajada (resumen bajo el título de ESTA nota), todos los párrafos informativos y los subtítulos internos que organicen el contenido. No es un resumen ni una selección: si un párrafo es parte de la nota, va incluido.
+
+Excluye únicamente lo que no pertenece al artículo: menús, publicidad, botones, enlaces o notas relacionadas ("Lee también", "Te puede interesar"), invitaciones a redes sociales o boletines, créditos de autor, fechas, pies de foto, avisos legales y textos de otras notas.
+
+No escribas ni modifiques texto: el sistema copiará literalmente los bloques cuyos IDs devuelvas.
+
+4. MOTIVO
+
+En "motivo" explica en una frase breve por qué la nota es o no relevante.`;
 
 @Injectable()
 export class AlertsService {
@@ -225,246 +378,126 @@ export class AlertsService {
   private readonly chatId = process.env.TELEGRAM_CHAT_ID;
   private readonly anthropic = new Anthropic();
 
-  async generarMensaje(
-    titulo: string,
-    fuente: string,
-    urlReal: string,
-    candidatos: string[],
-  ): Promise<string> {
-    try {
-      if (candidatos.length < 3) {
-        this.logger.error(
-          `No hay suficientes candidatos editoriales: ${candidatos.length}`,
-        );
-        return '';
-      }
+  private async clasificar(titulo: string, medio: Medio, url: string, bloques: string[], resumen: string) {
+    const contenido =
+      bloques.length > 0
+        ? 'BLOQUES EXTRAÍDOS DE LA PÁGINA:\n\n' + bloques.map((t, i) => `[${i}] ${t}`).join('\n')
+        : 'No se pudo extraer el texto de la página. Resumen de Google News (no devuelvas IDs):\n' +
+          (resumen || '(sin resumen)');
 
-      const candidatosNumerados = candidatos
-        .map((texto, index) => `[${index}] ${texto}`)
-        .join('\n');
-
-      const systemPrompt = `MONITOREO DE PRENSA PEMEX
-
-Tu tarea es analizar una nota periodística sobre Pemex y clasificarla.
-
-REGLAS DEL SEMÁFORO:
-
-🟢 = Positiva:
-La nota presenta información favorable para Pemex, como avances, inversiones, logros, mejoras, beneficios, acuerdos favorables o resultados positivos.
-
-🟡 = Neutral:
-La nota es principalmente informativa y no presenta una valoración claramente favorable o desfavorable para Pemex.
-
-🔴 = Negativa:
-La nota presenta información desfavorable para Pemex, como accidentes, fugas, derrames, fallas, deudas, pérdidas, sanciones, denuncias, irregularidades, problemas financieros, deterioro operativo, críticas o riesgos.
-
-REGLAS DE LOS FRAGMENTOS:
-
-1. Debes seleccionar EXACTAMENTE 3 IDs.
-2. Cada ID debe corresponder a uno de los candidatos proporcionados.
-3. Los 3 IDs deben ser diferentes.
-4. Selecciona los 3 candidatos que mejor representen la información principal de la nota.
-5. Prioriza hechos concretos, cifras, declaraciones o información relevante sobre Pemex.
-6. No selecciones frases irrelevantes como fechas, créditos, autores, navegación, publicidad o redes sociales.
-7. NO escribas los fragmentos, NO los modifiques, NO inventes texto. Tu única función respecto de los fragmentos es seleccionar sus IDs.
-
-IMPORTANTE:
-
-El backend recuperará directamente el texto original asociado a los IDs seleccionados. No debes reconstruir ni escribir los fragmentos.`;
-
-      const userPrompt = `TÍTULO:
-${titulo}
-
-MEDIO:
-${fuente}
-
-URL:
-${urlReal}
-
-CANDIDATOS TEXTUALES EXTRAÍDOS DIRECTAMENTE DE LA NOTA:
-
-${candidatosNumerados}
-
-Selecciona exactamente 3 IDs que representen mejor la información principal de la nota.`;
-
-      const response = await this.anthropic.messages.parse({
-        model: 'claude-haiku-4-5',
-        max_tokens: 256,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: userPrompt }],
-        output_config: {
-          format: zodOutputFormat(ClasificacionSchema),
+    const response = await this.anthropic.messages.parse({
+      model: 'claude-haiku-4-5',
+      max_tokens: 1024,
+      system: SYSTEM_PROMPT,
+      messages: [
+        {
+          role: 'user',
+          content: `TÍTULO:\n${titulo}\n\nMEDIO:\n${medio.nombre} (${medio.estado})\n\nURL:\n${url}\n\n${contenido}`,
         },
-      });
+      ],
+      output_config: { format: zodOutputFormat(ClasificacionSchema) },
+    });
 
-      this.logger.log('===== CLAUDE SELECCION JSON =====');
-      this.logger.log(JSON.stringify(response.parsed_output));
-      this.logger.log('===== FIN CLAUDE SELECCION JSON =====');
+    return response.parsed_output;
+  }
 
-      const parsed = response.parsed_output;
+  /** Lee, clasifica y formatea una nota, sin enviarla. */
+  async prepararAlerta(noticia: Noticia): Promise<AlertaPreparada> {
+    const lectura = await leerNota(noticia, this.logger);
+    if (lectura.estado !== 'leida') return lectura;
+    const { urlReal, medio, nota, titulo } = lectura;
 
-      if (!parsed) {
-        this.logger.error('Claude devolvió una estructura inválida');
-        return '';
-      }
-
-      const indices = parsed.fragmentos;
-
-      if (
-        indices.some(index => index < 0 || index >= candidatos.length) ||
-        new Set(indices).size !== 3
-      ) {
-        this.logger.error(
-          `Claude devolvió IDs inválidos: ${JSON.stringify(indices)}`,
-        );
-        return '';
-      }
-
-      /*
-       * CRÍTICO:
-       *
-       * Claude solamente seleccionó IDs.
-       * El texto que llegará a Telegram viene directamente del extractor.
-       */
-      const fragmentosSeleccionados = indices.map(
-        index => candidatos[index],
-      );
-
-      if (fragmentosSeleccionados.length !== 3) {
-        this.logger.error('No se pudieron recuperar 3 fragmentos');
-        return '';
-      }
-
-      const fragmentosTelegram = fragmentosSeleccionados
-        .map(fragmento => `• ${resaltarPemex(fragmento)}`)
-        .join('\n');
-
-      return `${parsed.semaforo} <b>${resaltarPemex(titulo)} | ${escaparTelegramHtml(fuente)} | Digital</b>
-
-${fragmentosTelegram}
-
-${escaparTelegramHtml(urlReal)}`;
+    let clasificacion: z.infer<typeof ClasificacionSchema> | null;
+    try {
+      clasificacion = await this.clasificar(titulo, medio, urlReal, nota.bloques, limpiar(noticia.resumen || ''));
     } catch (error) {
-      if (error instanceof Anthropic.RateLimitError) {
-        this.logger.error('Claude rate limit alcanzado: ' + error.message);
-      } else if (error instanceof Anthropic.AuthenticationError) {
-        this.logger.error('Claude API key inválida: ' + error.message);
-      } else if (error instanceof Anthropic.APIError) {
-        this.logger.error(
-          `Error Claude (${error.status}): ` + error.message,
-        );
-      } else {
-        this.logger.error(
-          'Error Claude: ' +
-            (error instanceof Error ? error.message : String(error)),
-        );
-      }
+      let motivo: string;
+      if (error instanceof Anthropic.RateLimitError) motivo = 'Claude rate limit alcanzado: ' + error.message;
+      else if (error instanceof Anthropic.AuthenticationError) motivo = 'Claude API key inválida: ' + error.message;
+      else if (error instanceof Anthropic.APIError) motivo = `Error Claude (${error.status}): ` + error.message;
+      else motivo = 'Error Claude: ' + (error instanceof Error ? error.message : String(error));
+      return { estado: 'error', motivo };
+    }
 
-      return '';
+    if (!clasificacion) return { estado: 'error', motivo: 'Claude devolvió una estructura inválida' };
+
+    this.logger.log(
+      `CLAUDE: relevante=${clasificacion.relevante} ${clasificacion.semaforo} ` +
+        `bloques=${clasificacion.parrafos.length}/${nota.bloques.length} | ${clasificacion.motivo}`,
+    );
+
+    if (!clasificacion.relevante) {
+      return { estado: 'descartada', motivo: `No relevante (${clasificacion.motivo}): ${titulo}` };
+    }
+
+    const ids = [...new Set(clasificacion.parrafos)].sort((a, b) => a - b);
+    if (nota.bloques.length > 0 && ids.length === 0) {
+      return { estado: 'error', motivo: 'Claude no seleccionó ningún bloque de una nota relevante' };
+    }
+    if (ids.some(i => i < 0 || i >= nota.bloques.length)) {
+      return { estado: 'error', motivo: `Claude devolvió IDs fuera de rango: ${JSON.stringify(ids)}` };
+    }
+
+    /*
+     * Claude solo eligió IDs: el texto sale literal del extractor.
+     */
+    const parrafos = ids.map(i => nota.bloques[i]);
+
+    const mensaje = formatearWhatsApp(
+      clasificacion.semaforo,
+      titulo,
+      medio.nombre,
+      parrafos,
+      nota.parcial,
+      urlReal,
+    );
+
+    return { estado: 'lista', mensaje, titulo, medio };
+  }
+
+  /** Envía el texto como bloque de código (para copiar los asteriscos a WhatsApp). */
+  async enviarTelegram(mensaje: string): Promise<boolean> {
+    try {
+      for (const parte of partirMensaje(mensaje)) {
+        await axios.post(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+          chat_id: this.chatId,
+          text: `<pre>${escaparTelegramHtml(parte)}</pre>`,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        });
+        await new Promise(r => setTimeout(r, 1000));
+      }
+      return true;
+    } catch (error) {
+      this.logger.error('Error Telegram: ' + (error instanceof Error ? error.message : String(error)));
+      return false;
     }
   }
 
-  async enviarAlerta(noticia: Noticia): Promise<void> {
-    const titulo = limpiar(noticia.titulo);
-    const fuente = limpiar(noticia.fuente);
+  async enviarAlerta(noticia: Noticia): Promise<ResultadoAlerta> {
+    const alerta = await this.prepararAlerta(noticia);
 
-    const urlReal = await resolverURL(noticia.url, this.logger);
-    const candidatos = await leerArticulo(urlReal, this.logger);
-
-    /*
-     * Si el publisher no pudo ser extraído, usamos el resumen como
-     * último recurso, pero NO fingimos que son tres fragmentos.
-     */
-    if (candidatos.length < 3) {
-      this.logger.warn(
-        `No se obtuvieron suficientes candidatos para: ${titulo}`,
-      );
-
-      const resumen = limpiar(noticia.resumen || '');
-
-      if (!resumen) {
-        this.logger.warn(`Sin contenido disponible: ${titulo}`);
-        return;
-      }
-
-      /*
-       * Intentamos construir candidatos únicamente a partir del resumen
-       * real recibido de Google News.
-       */
-      const fallback = resumen
-        .match(/[^.!?…]+(?:[.!?…]+|$)/g)
-        ?.map((x: string) => x.trim())
-        .filter((x: string) => x.length >= 30) || [];
-
-      if (fallback.length < 3) {
-        this.logger.warn(
-          `Contenido insuficiente incluso en fallback: ${titulo}`,
-        );
-        return;
-      }
-
-      candidatos.push(...fallback);
+    if (alerta.estado !== 'lista') {
+      const log = alerta.estado === 'error' ? this.logger.error : this.logger.log;
+      log.call(this.logger, `Alerta ${alerta.estado}: ${alerta.motivo}`);
+      return alerta.estado;
     }
 
-    this.logger.log('===== DEBUG ALERTA =====');
-    this.logger.log('TITULO: ' + titulo);
-    this.logger.log('FUENTE: ' + fuente);
-    this.logger.log('URL GOOGLE: ' + noticia.url);
-    this.logger.log('URL REAL: ' + urlReal);
-    this.logger.log('CANDIDATOS: ' + candidatos.length);
-    this.logger.log('===== FIN DEBUG =====');
+    this.logger.log('===== MENSAJE FINAL =====\n' + alerta.mensaje + '\n===== FIN MENSAJE FINAL =====');
 
-    const mensajeIA = await this.generarMensaje(
-      titulo,
-      fuente,
-      urlReal,
-      candidatos,
-    );
+    if (!(await this.enviarTelegram(alerta.mensaje))) return 'error';
 
-    this.logger.log('===== MENSAJE FINAL =====');
-    this.logger.log(mensajeIA);
-    this.logger.log('===== FIN MENSAJE FINAL =====');
-
-    /*
-     * No enviamos fallback de una sola línea.
-     *
-     * Si Claude no puede producir el contrato completo, preferimos
-     * NO mandar una alerta incompleta antes que romper el formato.
-     */
-    if (!mensajeIA) {
-      this.logger.warn(
-        `Alerta descartada por no cumplir contrato: ${titulo}`,
-      );
-      return;
-    }
-
-    try {
-      await axios.post(
-        `https://api.telegram.org/bot${this.botToken}/sendMessage`,
-        {
-          chat_id: this.chatId,
-          text: mensajeIA,
-          parse_mode: 'HTML',
-          disable_web_page_preview: false,
-        },
-      );
-
-      this.logger.log(
-        'Alerta enviada: ' + titulo.substring(0, 60),
-      );
-    } catch (error) {
-      this.logger.error(
-        'Error Telegram: ' +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    }
+    this.logger.log(`Alerta enviada: ${alerta.medio.nombre} | ${alerta.titulo.substring(0, 60)}`);
+    return 'enviada';
   }
 
   async enviarResumen(noticias: Noticia[], query: string): Promise<void> {
-    const texto = `MONITOREO: "${query}"\n${noticias.length} noticias encontradas\n\n` +
-      noticias.slice(0, 5).map((n, i) =>
-        `${i + 1}. ${limpiar(n.titulo.substring(0, 80))}\n   ${limpiar(n.fuente)}\n   ${n.url}`
-      ).join('\n\n');
+    const texto =
+      `MONITOREO: "${query}"\n${noticias.length} noticias encontradas\n\n` +
+      noticias
+        .slice(0, 5)
+        .map((n, i) => `${i + 1}. ${limpiar(n.titulo.substring(0, 80))}\n   ${limpiar(n.fuente)}\n   ${n.url}`)
+        .join('\n\n');
     try {
       await axios.post(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
         chat_id: this.chatId,
@@ -472,7 +505,7 @@ ${escaparTelegramHtml(urlReal)}`;
         disable_web_page_preview: true,
       });
     } catch (error) {
-      this.logger.error('Error resumen Telegram: ' + error.message);
+      this.logger.error('Error resumen Telegram: ' + (error instanceof Error ? error.message : String(error)));
     }
   }
 }
