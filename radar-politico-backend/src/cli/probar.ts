@@ -17,7 +17,8 @@
  *     Con --enviar lo manda además a Telegram.
  *
  *   npx ts-node --transpile-only src/cli/probar.ts ciclo [grupo] [limite] [--enviar]
- *     Búsqueda de un grupo + preparación de las primeras `limite` notas (default 3).
+ *     Búsqueda de un grupo + Claude sobre las `limite` notas más recientes que
+ *     pasen los filtros previos (default 3).
  */
 import 'dotenv/config';
 import { Logger } from '@nestjs/common';
@@ -60,11 +61,20 @@ async function main() {
       return;
     }
 
+    // De la más reciente a la más vieja, hasta tener `limite` notas que lleguen a Claude.
     const alerts = new AlertsService();
-    for (const { noticia } of candidatas.slice(-Number(arg2 ?? 3))) {
-      const alerta = await alerts.prepararAlerta(noticia);
+    let restantes = Number(arg2 ?? 3);
+    for (const { noticia } of [...candidatas].reverse()) {
+      if (restantes <= 0) break;
+      const lectura = await leerNota(noticia, logger);
+      if (lectura.estado !== 'leida') {
+        console.log(`· ${lectura.estado.toUpperCase()}: ${lectura.motivo}`);
+        continue;
+      }
+      restantes--;
+      const alerta = await alerts.prepararAlerta(noticia, lectura);
       if (alerta.estado !== 'lista') {
-        console.log(`\n[${alerta.estado.toUpperCase()}] ${alerta.motivo}`);
+        console.log(`\n[${alerta.estado.toUpperCase()}] ${alerta.motivo}\n`);
         continue;
       }
       console.log('\n' + alerta.mensaje + '\n');

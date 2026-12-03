@@ -326,7 +326,9 @@ export async function leerNota(noticia: Noticia, logger: Logger): Promise<NotaLe
   if (!medio) return { estado: 'descartada', motivo: `Fuera de cobertura: ${urlReal}` };
 
   const nota = await extraerNota(urlReal, logger);
-  const titulo = limpiar(noticia.titulo) || nota.tituloPagina;
+  // Algunos medios publican en Google News una ruta ("/noticia/...") en vez del titular.
+  const tituloRss = limpiar(noticia.titulo);
+  const titulo = tituloRss && !/^(\/|https?:)/.test(tituloRss) ? tituloRss : nota.tituloPagina;
   if (!titulo) return { estado: 'descartada', motivo: `Sin título: ${urlReal}` };
 
   if (!contieneTerminoAncla([titulo, noticia.resumen, ...nota.bloques].join('\n'))) {
@@ -402,8 +404,8 @@ export class AlertsService {
   }
 
   /** Lee, clasifica y formatea una nota, sin enviarla. */
-  async prepararAlerta(noticia: Noticia): Promise<AlertaPreparada> {
-    const lectura = await leerNota(noticia, this.logger);
+  async prepararAlerta(noticia: Noticia, leida?: NotaLeida): Promise<AlertaPreparada> {
+    const lectura = leida ?? (await leerNota(noticia, this.logger));
     if (lectura.estado !== 'leida') return lectura;
     const { urlReal, medio, nota, titulo } = lectura;
 
