@@ -10,6 +10,8 @@ export interface Noticia {
   fuenteUrl: string;
   fecha: string;
   resumen: string;
+  /** Texto completo en HTML, cuando viene del feed RSS del medio (content:encoded). */
+  contenidoHtml?: string;
 }
 
 /** Google News devuelve como máximo 100 resultados por consulta. */

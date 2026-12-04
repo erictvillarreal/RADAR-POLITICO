@@ -3,18 +3,19 @@ import { Cron } from '@nestjs/schedule';
 import Redis from 'ioredis';
 import { ScraperService } from '../scraper/scraper.service';
 import { AlertsService } from '../alerts/alerts.service';
-import { buscarNotasRegionales, gruposDelCiclo } from './busqueda';
+import { Candidata, buscarNotasRegionales } from './busqueda';
 
 /** Una nota procesada (enviada o descartada) no se vuelve a revisar en 48 h. */
 const TTL_PROCESADA_S = 48 * 60 * 60;
 /** Reintentos ante errores transitorios (Claude, Telegram, resolución de URL). */
 const MAX_INTENTOS = 3;
+/** Notas que fallaron y deben reintentarse en el siguiente ciclo, aunque ya no aparezcan en el feed. */
+const PREFIJO_PENDIENTE = 'pendiente:';
 
 @Injectable()
 export class MonitorService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MonitorService.name);
   private corriendo = false;
-  private ciclo = 0;
   private redis: Redis;
 
   constructor(
@@ -36,6 +37,20 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     await this.monitorear('cron');
   }
 
+  private async leerPendientes(): Promise<Candidata[]> {
+    const pendientes: Candidata[] = [];
+    let cursor = '0';
+    do {
+      const [siguiente, llaves] = await this.redis.scan(cursor, 'MATCH', PREFIJO_PENDIENTE + '*', 'COUNT', 100);
+      cursor = siguiente;
+      for (const llave of llaves) {
+        const json = await this.redis.get(llave);
+        if (json) pendientes.push({ clave: llave.slice(PREFIJO_PENDIENTE.length), noticia: JSON.parse(json) });
+      }
+    } while (cursor !== '0');
+    return pendientes;
+  }
+
   /** Devuelve false si ya había un ciclo en curso. */
   async monitorear(origen: string): Promise<boolean> {
     if (this.corriendo) {
@@ -49,11 +64,15 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     try {
       this.logger.log(`Iniciando monitoreo (${origen}) ${new Date().toLocaleString('es-MX')}`);
 
-      const grupos = gruposDelCiclo(this.ciclo++);
-      this.logger.log('Grupos de este ciclo: ' + grupos.map(g => g[0]).join(', '));
-      const { candidatas } = await buscarNotasRegionales(this.scraperService, this.logger, grupos);
+      // Primero lo que quedó pendiente de ciclos anteriores (falló Claude,
+      // Telegram, Google...), luego lo nuevo de este ciclo.
+      const pendientes = await this.leerPendientes();
+      const { candidatas } = await buscarNotasRegionales(this.scraperService, this.logger);
+      const claves = new Set(pendientes.map(p => p.clave));
+      const cola = [...pendientes, ...candidatas.filter(c => !claves.has(c.clave))];
+      if (pendientes.length) this.logger.log(`${pendientes.length} notas pendientes de ciclos anteriores`);
 
-      for (const { clave, noticia } of candidatas) {
+      for (const { clave, noticia } of cola) {
         try {
           const llave = 'nota:' + clave;
           if (await this.redis.get(llave)) {
@@ -71,10 +90,14 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
             if (intentos >= MAX_INTENTOS) {
               this.logger.warn(`Nota abandonada tras ${intentos} intentos: ${noticia.titulo}`);
               await this.redis.set(llave, 'error', 'EX', TTL_PROCESADA_S);
+              await this.redis.del(PREFIJO_PENDIENTE + clave);
+            } else {
+              await this.redis.set(PREFIJO_PENDIENTE + clave, JSON.stringify(noticia), 'EX', TTL_PROCESADA_S);
             }
           } else {
             conteo[resultado === 'enviada' ? 'enviadas' : 'descartadas']++;
             await this.redis.set(llave, resultado, 'EX', TTL_PROCESADA_S);
+            await this.redis.del(PREFIJO_PENDIENTE + clave);
           }
 
           await new Promise(r => setTimeout(r, 2000));

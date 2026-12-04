@@ -2,8 +2,9 @@
  * Pruebas manuales del pipeline sin pasar por el cron ni por Redis.
  *
  *   npx ts-node --transpile-only src/cli/probar.ts busqueda [grupo]
- *     Solo búsqueda: lista las notas de cobertura de las últimas 24 h.
- *     No llama a Claude ni a Telegram. `grupo` = índice de GRUPOS_BUSQUEDA (0 = Pemex...).
+ *     Solo búsqueda (feeds de los medios + Google News): lista las notas de
+ *     cobertura de las últimas 24 h. No llama a Claude ni a Telegram.
+ *     `grupo` = índice de GRUPOS_BUSQUEDA para Google (0 = Pemex...); sin él, todos.
  *
  *   npx ts-node --transpile-only src/cli/probar.ts previo [grupo] [limite]
  *     Búsqueda + filtros deterministas (cobertura, extracción, palabras clave)

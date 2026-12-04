@@ -1,10 +1,23 @@
 import { Logger } from '@nestjs/common';
+import axios from 'axios';
 import { createHash } from 'crypto';
+import * as xml2js from 'xml2js';
 import { MAX_RESULTADOS_GOOGLE, Noticia, ScraperService } from '../scraper/scraper.service';
-import { GRUPOS_BUSQUEDA, consultaDeGrupo } from '../keywords';
-import { hostEnCobertura, sitiosDeBusqueda } from '../medios';
+import { GRUPOS_BUSQUEDA, consultaDeGrupo, pasaFiltroPalabrasClave } from '../keywords';
+import { MEDIOS_REGIONALES, Medio, hostEnCobertura, sitioDeBusqueda } from '../medios';
 
-/** Medios por consulta inicial; si Google topa en 100 resultados, el lote se parte en dos. */
+/*
+ * Cada ciclo (30 min) revisa los 94 medios de cobertura por dos vías:
+ *
+ * 1. Feed propio del medio (RSS o sitemap de noticias): trae TODO lo que
+ *    publicó, sin depender de Google. Se filtra por palabra clave con el
+ *    título y, si el feed lo trae, el texto completo.
+ *
+ * 2. Google News con `site:` + palabras clave, solo para los medios sin
+ *    feed, con feed caído o viejo, o cuyo feed no trae el texto completo
+ *    (la palabra clave puede estar solo en el cuerpo de la nota).
+ */
+
 const SITIOS_POR_LOTE = 10;
 /** Solo se parte un lote una vez (10 → 5 + 5) para acotar el número de consultas. */
 const MAX_DIVISIONES = 1;
@@ -12,21 +25,12 @@ const MAX_DIVISIONES = 1;
 const MAX_ERRORES_SEGUIDOS = 3;
 const PAUSA_ENTRE_CONSULTAS_MS = Number(process.env.PAUSA_GOOGLE_MS) || 3000;
 const VENTANA_MS = 24 * 60 * 60 * 1000;
+/** Un feed cuya nota más reciente tiene más de 3 días se considera abandonado. */
+const FEED_VIEJO_MS = 3 * 24 * 60 * 60 * 1000;
+const FEEDS_EN_PARALELO = 6;
 
-/**
- * Grupos a buscar en un ciclo: el grupo principal (Pemex) siempre, más
- * `porCiclo` grupos secundarios en rotación. Con 6 secundarios y 2 por
- * ciclo, cada término se busca cada 90 minutos; como la ventana es de
- * 24 horas, ninguna nota se pierde por la rotación, solo llega más tarde.
- */
-export function gruposDelCiclo(ciclo: number, porCiclo = 2): string[][] {
-  const [principal, ...secundarios] = GRUPOS_BUSQUEDA;
-  const elegidos = Array.from(
-    { length: Math.min(porCiclo, secundarios.length) },
-    (_, i) => secundarios[(ciclo * porCiclo + i) % secundarios.length],
-  );
-  return [principal, ...elegidos];
-}
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
 export interface Candidata {
   clave: string;
@@ -35,6 +39,9 @@ export interface Candidata {
 
 export interface ResultadoBusqueda {
   candidatas: Candidata[];
+  feedsOk: number;
+  feedsFallidos: string[];
+  sinPalabraClave: number;
   consultas: number;
   erroresGoogle: number;
   fueraDeCobertura: number;
@@ -49,6 +56,19 @@ function hostDe(url: string): string {
   }
 }
 
+function textoPlano(html: string): string {
+  return html
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** Identificador estable de una nota: el mismo titular en el mismo medio. */
 export function claveNota(noticia: Noticia): string {
   const titulo = noticia.titulo
@@ -61,17 +81,95 @@ export function claveNota(noticia: Noticia): string {
   return createHash('md5').update(medio + '|' + titulo).digest('hex');
 }
 
+async function descargarXml(url: string): Promise<any> {
+  const { data } = await axios.get(url, {
+    timeout: 15000,
+    responseType: 'text',
+    headers: { 'User-Agent': UA, Accept: 'application/rss+xml, application/xml, text/xml, */*' },
+  });
+  return xml2js.parseStringPromise(data);
+}
+
+const MESES: Record<string, string> = {
+  ene: 'Jan', feb: 'Feb', mar: 'Mar', abr: 'Apr', may: 'May', jun: 'Jun',
+  jul: 'Jul', ago: 'Aug', sep: 'Sep', oct: 'Oct', nov: 'Nov', dic: 'Dec',
+};
+
+/** Normaliza fechas de feeds; algunos medios las publican en español ("JUE, 03 DIC 2026 17:07:00 -06:00"). */
+export function normalizarFecha(fecha: string): string {
+  if (!Number.isNaN(new Date(fecha).getTime())) return fecha;
+  const m = fecha.match(/(\d{1,2})\s+([a-zA-Z]{3})[a-zA-Z]*\.?\s+(\d{4})\s+(\d{1,2}:\d{2}(?::\d{2})?)\s*([+-]\d{2}:?\d{2}|GMT|UTC|Z)?/);
+  if (!m) return fecha;
+  const mes = MESES[m[2].toLowerCase()];
+  if (!mes) return fecha;
+  const zona = (m[5] || '+0000').replace(':', '');
+  const iso = `${m[1]} ${mes} ${m[3]} ${m[4]} ${zona === 'Z' ? 'GMT' : zona}`;
+  return Number.isNaN(new Date(iso).getTime()) ? fecha : new Date(iso).toISOString();
+}
+
+function primero(valor: any): string {
+  const v = Array.isArray(valor) ? valor[0] : valor;
+  if (v === undefined || v === null) return '';
+  return typeof v === 'object' ? String(v._ ?? '') : String(v);
+}
+
+/** Lee el feed de un medio. Devuelve las notas, o lanza si el feed falló. */
+export async function leerFeed(medio: Medio): Promise<Noticia[]> {
+  let xml = await descargarXml(medio.feed!);
+
+  // Índice de sitemaps (p. ej. Milenio): se leen los sitemaps que contiene.
+  if (xml?.sitemapindex) {
+    const hijos: string[] = (xml.sitemapindex.sitemap || []).map((s: any) => primero(s.loc)).slice(0, 3);
+    const urls: any[] = [];
+    for (const hijo of hijos) urls.push(...((await descargarXml(hijo))?.urlset?.url || []));
+    xml = { urlset: { url: urls } };
+  }
+
+  const base = `https://${medio.dominio}${medio.ruta ?? ''}`;
+  const comun = { fuente: medio.nombre, fuenteUrl: base };
+
+  if (xml?.urlset) {
+    return (xml.urlset.url || []).map((u: any): Noticia => {
+      const news = u['news:news']?.[0] || {};
+      return {
+        ...comun,
+        titulo: textoPlano(primero(news['news:title'])),
+        url: primero(u.loc).trim(),
+        fecha: normalizarFecha(primero(news['news:publication_date']) || primero(u.lastmod)),
+        resumen: '',
+      };
+    });
+  }
+
+  const items = xml?.rss?.channel?.[0]?.item || [];
+  return items.map((it: any): Noticia => {
+    const contenido = primero(it['content:encoded']);
+    return {
+      ...comun,
+      titulo: textoPlano(primero(it.title)),
+      url: primero(it.link).trim(),
+      fecha: normalizarFecha(primero(it.pubDate) || primero(it['dc:date'])),
+      resumen: textoPlano(primero(it.description)),
+      contenidoHtml: contenido || undefined,
+    };
+  });
+}
+
 /**
- * Busca en Google News las palabras clave del protocolo, acotadas con `site:`
- * a los medios de cobertura, y devuelve las notas de las últimas 24 horas.
+ * Lee los feeds de los medios y luego busca en Google News los medios que
+ * lo necesitan. Devuelve las notas de las últimas 24 horas.
  */
 export async function buscarNotasRegionales(
   scraper: ScraperService,
   logger: Logger,
   grupos: string[][] = GRUPOS_BUSQUEDA,
+  medios: Medio[] = MEDIOS_REGIONALES,
 ): Promise<ResultadoBusqueda> {
   const resultado: ResultadoBusqueda = {
     candidatas: [],
+    feedsOk: 0,
+    feedsFallidos: [],
+    sinPalabraClave: 0,
     consultas: 0,
     erroresGoogle: 0,
     fueraDeCobertura: 0,
@@ -81,9 +179,10 @@ export async function buscarNotasRegionales(
   const limite = Date.now() - VENTANA_MS;
 
   const agregar = (noticia: Noticia) => {
-    if (!noticia.url) return;
+    if (!noticia.url || !noticia.titulo) return;
     const fecha = new Date(noticia.fecha).getTime();
-    if (!Number.isNaN(fecha) && fecha < limite) {
+    // Sin fecha legible no se puede saber si es de hoy: se descarta para no reenviar notas viejas.
+    if (Number.isNaN(fecha) || fecha < limite) {
       resultado.viejas++;
       return;
     }
@@ -97,6 +196,51 @@ export async function buscarNotasRegionales(
     vistas.add(clave);
     resultado.candidatas.push({ clave, noticia });
   };
+
+  /* ---------- 1. Feeds propios ---------- */
+
+  const buscarEnGoogle: Medio[] = medios.filter(m => !m.feed);
+  const conFeed = medios.filter(m => m.feed);
+
+  for (let i = 0; i < conFeed.length; i += FEEDS_EN_PARALELO) {
+    await Promise.all(
+      conFeed.slice(i, i + FEEDS_EN_PARALELO).map(async medio => {
+        let notas: Noticia[];
+        try {
+          notas = await leerFeed(medio);
+        } catch (error) {
+          resultado.feedsFallidos.push(medio.nombre);
+          logger.warn(
+            `Feed de ${medio.nombre} falló (${error instanceof Error ? error.message : String(error)}); se busca en Google`,
+          );
+          buscarEnGoogle.push(medio);
+          return;
+        }
+
+        const masReciente = Math.max(...notas.map(n => new Date(n.fecha).getTime()).filter(t => !Number.isNaN(t)));
+        if (!notas.length || !(masReciente > Date.now() - FEED_VIEJO_MS)) {
+          resultado.feedsFallidos.push(medio.nombre);
+          logger.warn(`Feed de ${medio.nombre} sin notas recientes; se busca en Google`);
+          buscarEnGoogle.push(medio);
+          return;
+        }
+
+        resultado.feedsOk++;
+        if (!medio.textoCompleto) buscarEnGoogle.push(medio);
+
+        for (const nota of notas) {
+          const cuerpo = nota.contenidoHtml ? textoPlano(nota.contenidoHtml) : '';
+          if (!pasaFiltroPalabrasClave(nota.titulo + '\n' + nota.resumen, cuerpo)) {
+            resultado.sinPalabraClave++;
+            continue;
+          }
+          agregar(nota);
+        }
+      }),
+    );
+  }
+
+  /* ---------- 2. Google News para los medios que lo necesitan ---------- */
 
   let erroresSeguidos = 0;
 
@@ -124,7 +268,7 @@ export async function buscarNotasRegionales(
     }
   };
 
-  const sitios = sitiosDeBusqueda();
+  const sitios = [...new Set(buscarEnGoogle.map(sitioDeBusqueda))];
   for (const grupo of grupos) {
     const consulta = consultaDeGrupo(grupo);
     for (let i = 0; i < sitios.length; i += SITIOS_POR_LOTE) {
@@ -137,9 +281,11 @@ export async function buscarNotasRegionales(
   );
 
   logger.log(
-    `BÚSQUEDA: ${resultado.consultas} consultas, ${resultado.erroresGoogle} errores Google, ` +
-      `${resultado.candidatas.length} notas candidatas (descartadas: ${resultado.viejas} de más de 24 h, ` +
-      `${resultado.fueraDeCobertura} fuera de cobertura)`,
+    `BÚSQUEDA: ${resultado.feedsOk} feeds leídos` +
+      (resultado.feedsFallidos.length ? ` (fallaron: ${resultado.feedsFallidos.join(', ')})` : '') +
+      `, ${sitios.length} medios en Google (${resultado.consultas} consultas, ${resultado.erroresGoogle} errores). ` +
+      `${resultado.candidatas.length} notas candidatas; descartadas: ${resultado.sinPalabraClave} sin palabra clave en el feed, ` +
+      `${resultado.viejas} de más de 24 h, ${resultado.fueraDeCobertura} fuera de cobertura`,
   );
 
   return resultado;

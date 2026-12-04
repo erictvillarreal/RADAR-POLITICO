@@ -7,7 +7,7 @@ import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { GoogleDecoder } from 'google-news-url-decoder';
 import { Noticia } from '../scraper/scraper.service';
 import { Medio, medioPorUrl } from '../medios';
-import { PALABRAS_CONTEXTO, contieneTerminoAncla } from '../keywords';
+import { PALABRAS_CONTEXTO, pasaFiltroPalabrasClave } from '../keywords';
 
 const ClasificacionSchema = z.object({
   relevante: z.boolean(),
@@ -31,8 +31,12 @@ export interface NotaExtraida {
   tituloPagina: string;
 }
 
-/** Límite de Telegram: 4096 caracteres por mensaje. Dejamos margen. */
-const MAX_CARACTERES_TELEGRAM = 3800;
+/**
+ * Límite fijo de la API de Telegram: 4096 caracteres por mensaje (no se
+ * puede ampliar). Las etiquetas <pre> no cuentan; solo el texto visible.
+ * Solo si la nota excede este límite se envía en varios mensajes.
+ */
+const MAX_CARACTERES_TELEGRAM = 4096;
 
 const AVISO_SIN_TEXTO =
   '• [No fue posible recuperar el texto de la nota desde el sitio del medio.]';
@@ -263,6 +267,17 @@ export async function extraerNota(url: string, logger?: Logger): Promise<NotaExt
   }
 }
 
+/** Párrafos y subtítulos de un fragmento HTML (texto completo de un feed RSS). */
+export function bloquesDeHtml(html: string): string[] {
+  const $ = cheerio.load(html);
+  $('script, style, iframe, figure, figcaption').remove();
+  const bloques = $('p, h2, h3, h4')
+    .map((_, el) => normalizarEspacios($(el).text()))
+    .get()
+    .filter((t: string) => t.length > 0);
+  return [...new Set(bloques)].slice(0, 150);
+}
+
 /** Arma el texto final en formato WhatsApp, según el protocolo. */
 export function formatearWhatsApp(
   semaforo: string,
@@ -326,12 +341,21 @@ export async function leerNota(noticia: Noticia, logger: Logger): Promise<NotaLe
   if (!medio) return { estado: 'descartada', motivo: `Fuera de cobertura: ${urlReal}` };
 
   const nota = await extraerNota(urlReal, logger);
+
+  // Si el sitio no dejó leer la nota pero su feed trae el texto completo, usamos el feed.
+  if (nota.bloques.filter(b => b.length >= 40).length < 2 && noticia.contenidoHtml) {
+    const delFeed = bloquesDeHtml(noticia.contenidoHtml);
+    if (delFeed.length > 0) {
+      logger.log(`EXTRACTOR: ${delFeed.length} bloques tomados del feed del medio`);
+      nota.bloques = delFeed;
+    }
+  }
   // Algunos medios publican en Google News una ruta ("/noticia/...") en vez del titular.
   const tituloRss = limpiar(noticia.titulo);
   const titulo = tituloRss && !/^(\/|https?:)/.test(tituloRss) ? tituloRss : nota.tituloPagina;
   if (!titulo) return { estado: 'descartada', motivo: `Sin título: ${urlReal}` };
 
-  if (!contieneTerminoAncla([titulo, noticia.resumen, ...nota.bloques].join('\n'))) {
+  if (!pasaFiltroPalabrasClave(titulo + '\n' + noticia.resumen, nota.bloques.join('\n'))) {
     return { estado: 'descartada', motivo: `Sin palabras clave en el texto: ${titulo}` };
   }
 

@@ -75,3 +75,16 @@ const REGEX_ANCLA = new RegExp(
 export function contieneTerminoAncla(texto: string): boolean {
   return REGEX_ANCLA.test(sinAcentos(texto));
 }
+
+function contarTerminosAncla(texto: string): number {
+  return (sinAcentos(texto).match(new RegExp(REGEX_ANCLA.source, 'g')) || []).length;
+}
+
+/**
+ * Regla para decidir si una nota vale la llamada a Claude: un término ancla
+ * en el titular o resumen, o al menos 2 menciones en el cuerpo (una sola
+ * mención suele ser de paso: "el camión llevaba diésel").
+ */
+export function pasaFiltroPalabrasClave(titular: string, cuerpo: string): boolean {
+  return contieneTerminoAncla(titular) || contarTerminosAncla(cuerpo) >= 2;
+}
