@@ -403,6 +403,25 @@ export class AlertsService {
   private readonly botToken = process.env.TELEGRAM_BOT_TOKEN;
   private readonly chatId = process.env.TELEGRAM_CHAT_ID;
   private readonly anthropic = new Anthropic();
+  private ultimoAviso = 0;
+
+  /**
+   * Aviso al chat cuando el sistema no puede operar (p. ej. sin créditos de
+   * Claude). Como máximo uno cada 6 horas para no saturar el chat.
+   */
+  async avisarFalla(motivo: string): Promise<void> {
+    if (Date.now() - this.ultimoAviso < 6 * 60 * 60 * 1000) return;
+    this.ultimoAviso = Date.now();
+    try {
+      await axios.post(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+        chat_id: this.chatId,
+        text: `⚠️ RADAR detenido: las notas no se están procesando.\n${motivo.substring(0, 300)}`,
+        disable_web_page_preview: true,
+      });
+    } catch (error) {
+      this.logger.error('No se pudo enviar el aviso de falla: ' + (error instanceof Error ? error.message : String(error)));
+    }
+  }
 
   private async clasificar(titulo: string, medio: Medio, url: string, bloques: string[], resumen: string) {
     const contenido =
@@ -442,6 +461,14 @@ export class AlertsService {
       else if (error instanceof Anthropic.AuthenticationError) motivo = 'Claude API key inválida: ' + error.message;
       else if (error instanceof Anthropic.APIError) motivo = `Error Claude (${error.status}): ` + error.message;
       else motivo = 'Error Claude: ' + (error instanceof Error ? error.message : String(error));
+
+      // Sin créditos o sin key válida, ninguna nota va a salir: avisar al chat.
+      const critico =
+        error instanceof Anthropic.AuthenticationError ||
+        error instanceof Anthropic.PermissionDeniedError ||
+        (error instanceof Anthropic.APIError && /credit|billing|balance/i.test(error.message));
+      if (critico) await this.avisarFalla(motivo);
+
       return { estado: 'error', motivo };
     }
 
