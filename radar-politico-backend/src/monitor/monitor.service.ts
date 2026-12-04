@@ -1,5 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Cron } from '@nestjs/schedule';
+import { Interval } from '@nestjs/schedule';
 import Redis from 'ioredis';
 import { ScraperService } from '../scraper/scraper.service';
 import { AlertsService } from '../alerts/alerts.service';
@@ -32,7 +32,12 @@ export class MonitorService implements OnModuleInit, OnModuleDestroy {
     await this.redis?.quit();
   }
 
-  @Cron('0 */30 * * * *')
+  /**
+   * Cada 40 minutos (antes 30): menos consultas a Google por hora para
+   * reducir bloqueos de la IP de Railway como el del 3-dic (14:00-15:41).
+   * Cuenta desde el arranque del servicio.
+   */
+  @Interval(40 * 60 * 1000)
   async monitorearProgramado() {
     await this.monitorear('cron');
   }

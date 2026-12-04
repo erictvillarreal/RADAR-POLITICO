@@ -368,22 +368,28 @@ Recibirás una nota publicada por un medio de Nuevo León, Coahuila, Chihuahua, 
 
 1. RELEVANCIA
 
-La nota es relevante si su tema central, o un tema sustancial dentro de ella, es alguno de estos:
+La nota es relevante SOLO si su tema central (de lo que trata la nota, no un efecto secundario o una mención dentro de otro tema) es alguno de estos:
 - Pemex o Petróleos Mexicanos: instalaciones, operaciones, directivos (Juan Carlos Carpio Fragoso, director general), trabajadores, sindicato petrolero, jubilados, prestaciones, contrato colectivo, proveedores, pagos, deuda, inversión, pérdidas, producción o refinación.
 - La Refinería Cadereyta, TADs, centros de distribución, ductos, poliductos, gasoductos, oleoductos o estaciones de bombeo, y sus incidentes o impactos: fugas, derrames, incendios, explosiones, conatos, accidentes, siniestros, contaminación, emisiones, azufre, H2S, olores, evacuaciones, protección civil, riesgos, lesionados o fallecidos.
 - Combustibles e hidrocarburos: gasolina, diésel, turbosina, combustóleo, gas LP; huachicol, tomas clandestinas, robo de combustible, hidrocarburo ilícito; pipas, autotanques, carrotanques o transporte por ducto.
 - Política energética: SENER, soberanía energética, reforma energética, fracking, política petrolera.
 - Calidad del aire, emisiones industriales, inventario de emisiones y partículas contaminantes (PM2.5, PM10) en las entidades de cobertura, incluidos los posicionamientos del gobernador Samuel García o de Raúl Lozano, secretario de Medio Ambiente de Nuevo León.
 
-No es relevante si esos términos aparecen solo de paso (por ejemplo, una gasolinera como referencia de ubicación en una nota policiaca, o una mención aislada dentro de una nota de otro tema).
+No es relevante si esos términos aparecen solo de paso o como consecuencia de otro tema. Ejemplos NO relevantes:
+- Paros de transportistas, bloqueos carreteros o inseguridad que "podrían afectar el abasto de combustibles" (el tema central es el transporte o la seguridad).
+- Una gasolinera como referencia de ubicación en una nota policiaca.
+- Precios internacionales del petróleo o noticias petroleras de otros países sin relación directa con Pemex o México.
+- Notas de otro tema que mencionan a Pemex o los combustibles en una sola frase.
+En caso de duda, la nota NO es relevante.
 
 Palabras clave del protocolo, como referencia: ${PALABRAS_CONTEXTO.join(', ')}.
 
-2. SEMÁFORO (enfoque predominante de la nota respecto de Pemex y el sector)
+2. SEMÁFORO (impacto de la nota para Pemex, su reputación o sus operaciones; no el tono general de la noticia)
 
 🟢 Positiva: avances, inversiones, logros, mejoras, beneficios, acuerdos favorables o resultados positivos.
 🟡 Neutral: principalmente informativa, sin valoración claramente favorable o desfavorable.
 🔴 Negativa: accidentes, fugas, derrames, incendios, fallas, deudas, pérdidas, sanciones, denuncias, irregularidades, problemas financieros, deterioro operativo, contaminación, críticas o riesgos.
+Si la nota es relevante pero no atribuye nada a Pemex (p. ej. un robo de combustible a un particular o una política del gobierno sin efecto directo en Pemex), usa 🟡.
 
 3. BLOQUES DE LA NOTA
 
